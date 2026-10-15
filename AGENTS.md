@@ -127,6 +127,10 @@ interactivity Astro can't express declaratively.
   `pnpm test:astro`.
 - CI (`.github/workflows/main.yml`) runs `pnpm test` before `pnpm build` on
   every push to main — a failing test blocks deploy.
+- Pull requests deploy a preview Worker via `.github/workflows/preview.yml`
+  (see README.md "Preview deployments"). Previews have storage bindings
+  stripped by design; don't "fix" a preview by pointing it at production
+  D1/R2/KV.
 - The deploy and Terraform jobs are gated behind a `check-project-name` job
   that reads `package.json`'s `name` field: while it's still the placeholder
   `astro-workers-template`, both jobs are skipped (not failed). Run the

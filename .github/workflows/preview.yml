@@ -1,0 +1,151 @@
+name: Preview
+
+# One Worker per pull request, named <package.json name>-pr-<number>, with its
+# URL commented on the PR. Deleted when the PR is closed or merged.
+#
+# Previews never touch production data: every storage binding (KV, D1, R2)
+# is stripped from the preview build, and Worker secrets aren't copied
+# (secrets belong to the production Worker only). Code paths that need a
+# binding or secret will fail in a preview. If a project needs working
+# storage in previews, give previews their own resources rather than
+# pointing them at production ones. See README.md "Preview deployments".
+#
+# Previews are public on workers.dev unless the account's Cloudflare Access
+# covers *.workers.dev.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-pr-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Same gate as main.yml: a fresh clone still named after the template
+  # shouldn't deploy anything.
+  check-project-name:
+    name: Check project name is set
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+      preview_name: ${{ steps.check.outputs.preview_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: check
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          name="$(jq -r .name package.json)"
+          if [ "$name" = "astro-workers-template" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::package.json still has the placeholder name — skipping preview."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Worker names are capped at 63 characters.
+          suffix="-pr-$PR_NUMBER"
+          echo "preview_name=${name:0:$((63 - ${#suffix}))}$suffix" >> "$GITHUB_OUTPUT"
+
+  deploy-preview:
+    name: Deploy preview
+    needs: check-project-name
+    # Fork PRs don't get repo secrets, so they can't deploy.
+    if: >-
+      needs.check-project-name.outputs.configured == 'true' &&
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      PREVIEW_NAME: ${{ needs.check-project-name.outputs.preview_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm test
+
+      # Must run before `pnpm build`: @astrojs/cloudflare snapshots the
+      # wrangler config into dist/server/wrangler.json and `wrangler deploy`
+      # deploys from that snapshot (see the note in main.yml). Full-line `//`
+      # comments are dropped first so jq can parse the file.
+      - name: Patch wrangler.jsonc for preview
+        run: |
+          grep -v '^[[:space:]]*//' wrangler.jsonc > wrangler.jsonc.tmp
+          jq --arg name "$PREVIEW_NAME" \
+            'del(.kv_namespaces, .d1_databases, .r2_buckets) | .name = $name' \
+            wrangler.jsonc.tmp > wrangler.jsonc
+          rm wrangler.jsonc.tmp
+
+      - run: pnpm build
+
+      # The one patch that has to come *after* the build: with kv_namespaces
+      # gone, @astrojs/cloudflare re-adds SESSION to the snapshot without an
+      # id, and wrangler would then auto-provision an untracked KV namespace
+      # for every preview (leaked on cleanup, and the 10014 failure on the
+      # next push). Removing it here leaves the preview with no KV at all;
+      # Astro.session simply has no backend there.
+      - name: Drop the adapter's SESSION binding from the build snapshot
+        run: |
+          jq 'del(.kv_namespaces)' dist/server/wrangler.json > wrangler.json.tmp
+          mv wrangler.json.tmp dist/server/wrangler.json
+
+      - name: Deploy preview Worker
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
+
+      - name: Comment preview URL on PR
+        uses: actions/github-script@v7
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const marker = '<!-- preview-url -->'
+            const body = `${marker}\nPreview: ${process.env.PREVIEW_URL}\n\nUpdated for ${process.env.SHA.slice(0, 7)}.`
+            const { owner, repo } = context.repo
+            const issue_number = context.payload.pull_request.number
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number })
+            const existing = comments.find(c => c.body?.includes(marker))
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body })
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body })
+            }
+
+  cleanup-preview:
+    name: Delete preview
+    needs: check-project-name
+    if: >-
+      needs.check-project-name.outputs.configured == 'true' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - run: npx --yes wrangler@4 delete --name "$PREVIEW_NAME" --force
+        env:
+          PREVIEW_NAME: ${{ needs.check-project-name.outputs.preview_name }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

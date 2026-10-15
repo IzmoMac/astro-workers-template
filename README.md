@@ -89,6 +89,31 @@ accidentally deploy under the template's name. Run the `init-template` skill
 (or rename it manually in `package.json` and `wrangler.jsonc`) to clear the
 gate.
 
+### Preview deployments
+
+Every pull request from a branch in this repo gets its own Worker,
+`<package.json name>-pr-<number>` (`.github/workflows/preview.yml`). The
+preview URL is posted as a comment on the PR and updated on each push; the
+Worker is deleted when the PR is closed or merged. It uses the same two
+secrets as `main.yml` (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) and
+the same `check-project-name` gate. PRs from forks are skipped, since they
+don't get repo secrets.
+
+Previews never touch production data:
+
+- **Storage bindings are stripped.** `kv_namespaces`, `d1_databases` and
+  `r2_buckets` are removed before the build, and the `SESSION` binding the
+  adapter re-adds is removed from the build snapshot afterwards (otherwise
+  wrangler would auto-provision an untracked KV namespace per preview).
+  Pages that read D1/R2/KV will error in a preview. If a project needs
+  working storage there, give previews their own resources (e.g. a
+  Terraform-managed `<name>-preview` D1 database, patched in by the
+  workflow) rather than pointing them at production ones.
+- **Secrets aren't copied.** `wrangler secret put` values belong to the
+  production Worker only; plain `vars` in `wrangler.jsonc` do carry over.
+- **Previews are public** on `workers.dev` unless Cloudflare Access covers
+  them.
+
 ## 👀 Want to learn more?
 
 Feel free to check [our documentation](https://docs.astro.build) or jump into our [Discord server](https://astro.build/chat).
