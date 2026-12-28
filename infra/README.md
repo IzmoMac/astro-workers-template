@@ -3,7 +3,7 @@
 Cloudflare resources for this project — D1 databases, KV namespaces, R2
 buckets, Durable Objects, and Zero Trust Access apps/policies once
 auth-gated routes exist — live here as Terraform, not created ad hoc via
-the dashboard or `wrangler d1 create`/`wrangler kv namespace create`/etc.
+the dashboard or `cf d1`/`cf kv`/`cf r2` create commands.
 See the root `CLAUDE.md`. This is currently a **skeleton**: `main.tf` has
 no resources yet, add them there as the project needs them.
 
@@ -37,17 +37,13 @@ means per resource type:
   and `jurisdiction = var.storage_jurisdiction`. `jurisdiction` is the real
   guarantee; `location` only nudges where the bucket is created. The
   Terraform state bucket itself (see "One-time setup" below) is already
-  created with `--jurisdiction eu` and everything here assumes that.
-- **KV**: `cloudflare_workers_kv_namespace` has **no `jurisdiction` argument
-  in the Terraform provider** — there's no way to set this from `main.tf`.
-  For a namespace that must stay EU-only (like the `SESSION` binding, see
-  "KV session binding → wrangler.jsonc wiring" below), create it manually
-  once with `wrangler kv namespace create <name> --jurisdiction eu`, then
-  run `terraform import cloudflare_workers_kv_namespace.<name>
-  <account_id>/<namespace_id>` so Terraform adopts and manages the
-  already-EU-restricted namespace instead of creating an unrestricted one.
+  created with an EU jurisdiction and everything here assumes that.
+- **KV**: same pattern — `jurisdiction = var.storage_jurisdiction` on
+  `cloudflare_workers_kv_namespace` (needs provider 5.30 or later). It can
+  only be set when the namespace is created.
 - **Durable Objects**: there's no Terraform resource for a DO namespace —
-  it's created implicitly by a `wrangler deploy` migration. Jurisdiction is
+  it's created on deploy from the class declared under `exports` in
+  `cloudflare.config.ts`. Jurisdiction is
   instead a runtime call in application code: `env.MY_DO.jurisdiction("eu")`
   before deriving an ID (e.g. `.idFromName(...)` /
   `.newUniqueId(...)`), on every code path that creates or looks up a
@@ -63,12 +59,11 @@ explicit reason to store data outside the EU, rather than hardcoding
 
 1. Create the state bucket:
    ```
-   npx wrangler r2 bucket create <project>-tfstate
+   pnpm exec cf r2 buckets create --name <project>-tfstate --cf-r2-jurisdiction eu
    ```
    `init.sh` and `.github/workflows/main.yml` assume an EU jurisdiction
-   bucket (endpoint `<account-id>.eu.r2.cloudflarestorage.com`) — pass
-   `--jurisdiction eu` when creating it, or update the endpoint in both
-   files if the bucket isn't jurisdiction-restricted (plain
+   bucket (endpoint `<account-id>.eu.r2.cloudflarestorage.com`). Update the
+   endpoint in both files if yours isn't jurisdiction-restricted (plain
    `<account-id>.r2.cloudflarestorage.com`). `region` is always `"auto"`
    regardless of jurisdiction — R2's S3-compatible API only accepts
    `wnam`/`enam`/`weur`/`eeur`/`apac`/`oc`/`auto`, not `"eu"`.
@@ -82,7 +77,7 @@ explicit reason to store data outside the EU, rather than hardcoding
    - `CLOUDFLARE_API_TOKEN` — Cloudflare API token for the provider itself.
      Scope it to whatever resource types `main.tf` actually manages (e.g.
      D1: Edit, Zero Trust Access: Edit). Same token is also used for
-     `wrangler deploy` in CI (and `wrangler d1 migrations apply`, once a
+     `cf deploy` in CI (and `cf d1 migrations apply`, once a
      project has D1 migrations), so it needs Workers Scripts: Edit and
      D1: Edit for those too — or use a separate narrower token, your call.
    - `CLOUDFLARE_ACCOUNT_ID`
@@ -95,87 +90,80 @@ explicit reason to store data outside the EU, rather than hardcoding
    the repo. Requires `gh auth login` first. Pass `owner/repo` as an
    argument if it can't infer the repo from the current git remote.
 
-## Wiring a Terraform-provisioned ID into wrangler.jsonc
+## Wiring a Terraform-provisioned ID into cloudflare.config.ts
 
-Some resources (a D1 database, a KV namespace, an R2 bucket...) only get
-their real ID after `terraform apply` — `wrangler.jsonc` can't hardcode one
-upfront. The pattern this template wires up (see the commented D1 example
-in `main.tf`/`outputs.tf` and `.github/workflows/main.yml`):
+Some resources (a D1 database, a KV namespace...) only get their ID after
+`terraform apply`, so it can't be hardcoded upfront. `cloudflare.config.ts`
+reads it from an environment variable instead. To add one:
 
-1. Add the resource in `main.tf` and a matching `output` in `outputs.tf`.
-2. Add the binding to `wrangler.jsonc` yourself, with a placeholder ID
-   (`00000000-0000-0000-0000-000000000000`) — it isn't meant to be
-   hand-edited afterwards.
-3. **CI**: the `terraform` job runs before `deploy-worker` and exposes any
-   matching output (e.g. `d1_database_id`) as a job output; `deploy-worker`
-   patches it into `wrangler.jsonc` with `jq`, but only if that output is
-   non-empty — projects that haven't added the resource yet just skip the
-   patch step. The committed placeholder is never actually deployed.
-   - **The patch step must run before `pnpm build`, not after.**
-     `@astrojs/cloudflare`'s build step snapshots the resolved wrangler
-     config into `dist/server/wrangler.json`, and `wrangler deploy` deploys
-     from that snapshot — not from the root `wrangler.jsonc`. Patch-after-build
-     bakes the placeholder ID into the snapshot and deploy fails with `D1
-     binding ... references database '00000000-...' which was not found`,
-     even though `terraform apply` and the patch step both succeeded. Don't
-     move the patch step back below `pnpm build` for "readability."
-   - **Local dev/tests**: `wrangler dev`, `astro dev`, and
-     `@cloudflare/vitest-pool-workers` all talk to local emulation
-     (Miniflare/`--local`) that doesn't care whether the ID matches a real
-     remote resource — the placeholder works fine for these.
-   - **Manual remote deploy** (outside CI): run `terraform apply` here
-     first, then patch `wrangler.jsonc` yourself with `terraform output
-     -raw <output-name>` before `wrangler deploy` — don't create the
-     resource by hand via `wrangler d1 create`/`wrangler kv namespace
-     create`/etc., it'd create an untracked duplicate outside Terraform.
+1. Add the resource in `main.tf` and an `output` for its ID in `outputs.tf`,
+   e.g. `d1_database_id`.
+2. Add the binding to `cloudflare.config.ts`, reading `TF_OUT_<OUTPUT NAME>`
+   with an all-zero fallback:
 
-## KV session binding → wrangler.jsonc wiring
+   ```ts
+   import { bindings, defineConfig } from 'cf/config';
 
-`@astrojs/cloudflare` auto-enables Astro's KV-backed sessions (the
-`SESSION` binding) at build time — regardless of whether the app actually
-calls `Astro.session` — and there's no adapter option to disable it (only
-[`sessionKVBindingName`](https://docs.astro.build/en/guides/integrations-guide/cloudflare/#sessions)
-to rename it). The same applies to Cloudflare Images (the `IMAGES`
-binding), though that one doesn't provision a resource so it doesn't fail
-the same way.
+   export default defineConfig(({ isPreview }) => ({
+     worker: {
+       // ...
+       env: {
+         DB: !isPreview && bindings.d1({
+           id: process.env.TF_OUT_D1_DATABASE_ID || '00000000-0000-0000-0000-000000000000',
+         }),
+       },
+     },
+   }));
+   ```
 
-If `wrangler.jsonc` doesn't declare the `SESSION` binding, `wrangler
-deploy` "auto-provisions" a KV namespace for it — but only successfully
-once. Every deploy after that fails with `a namespace with this account ID
-and title already exists [code: 10014]`, because the namespace wrangler
-silently created on the first deploy is never tracked anywhere for it to
-reuse. Watch for `Experimental: The following bindings need to be
-provisioned` in a `wrangler deploy` log — that's the signal a project
-needs this fixed rather than left to auto-provision.
+That's all — the workflow needs no changes:
 
-**Fix**: provision it the same way as the D1 database above — see the
-commented `cloudflare_workers_kv_namespace.session` example in `main.tf`
-and the matching `session_kv_namespace_id` output in `outputs.tf`. Once
-uncommented, add the binding to `wrangler.jsonc` yourself:
+- **CI**: the `terraform` job passes every non-sensitive string output to
+  `deploy-worker`, which exports each as `TF_OUT_<NAME>`. This happens
+  **before `pnpm build`**, and has to: the build evaluates
+  `cloudflare.config.ts` and writes the result to `.cloudflare/output`, and
+  `cf deploy --prebuilt` deploys from there.
+- **Local dev/tests**: `astro dev` and `@cloudflare/vitest-plugin` use local
+  emulation that doesn't care whether the ID is real, so the fallback works.
+- **Manual remote deploy**: export the variable first, e.g.
+  `export TF_OUT_D1_DATABASE_ID="$(terraform -chdir=infra output -raw d1_database_id)"`,
+  then `pnpm run deploy`.
 
-```jsonc
-"kv_namespaces": [
-  { "binding": "SESSION", "id": "00000000000000000000000000000000" }
-]
-```
+Keep the fallback. With no `id` at all, `cf deploy` auto-provisions a
+resource that Terraform doesn't know about; with a zero ID it fails instead.
 
-Note the placeholder is 32 zeros, not a UUID — KV namespace IDs are
-32-character lowercase hex, unlike D1's UUID `database_id`. CI patches the
-real ID in via the same `jq` step (and the same before-`pnpm build`
-ordering requirement) that patches `d1_database_id` — see "Wiring a
-Terraform-provisioned ID into wrangler.jsonc" above.
+KV namespace IDs are 32 hex characters, so use 32 zeros there. R2 buckets are
+bound by name, not ID: `bindings.r2({ name: '...', jurisdiction: 'eu' })`.
 
-**Recovery, if a project already hit the `code: 10014` failure**: an
-untracked namespace from a prior auto-provisioned deploy already exists.
-Find its ID (Cloudflare dashboard → Workers & Pages → KV, or `wrangler kv
-namespace list`), then either:
+`!isPreview &&` leaves the binding out of pull request previews. That makes
+`env.DB` possibly `undefined` in the generated types, which is accurate:
+handle it, or give previews their own database with
+`id: isPreview ? '<preview database id>' : process.env...`.
 
-- Check whether it's empty with `wrangler kv key list --namespace-id
-  <id>`, and if so delete it (dashboard or `wrangler kv namespace delete
-  --namespace-id <id>`) so Terraform can create a tracked replacement on
-  the next `terraform apply`, or
-- Adopt the existing namespace instead of replacing it: `terraform import
-  cloudflare_workers_kv_namespace.session <account_id>/<namespace_id>`.
+## Enabling sessions
+
+`@astrojs/cloudflare` backs `Astro.session` with a KV namespace bound as
+`SESSION`, and adds that binding to every build unless `session: false` is
+set. This template sets it, so projects that don't use sessions don't need a
+namespace. To turn sessions on:
+
+1. Uncomment `cloudflare_workers_kv_namespace.session` in `main.tf` and
+   `session_kv_namespace_id` in `outputs.tf`.
+2. Add the binding in `cloudflare.config.ts`:
+
+   ```ts
+   SESSION: bindings.kv({
+     id: isPreview
+       ? '<preview namespace id>'
+       : process.env.TF_OUT_SESSION_KV_NAMESPACE_ID || '00000000000000000000000000000000',
+   }),
+   ```
+
+   Previews need a real, separate namespace here (add a second one in
+   `main.tf`). `!isPreview &&` doesn't work for this binding: the adapter
+   would add `SESSION` back without an ID, and the preview deploy would then
+   auto-provision an untracked namespace.
+3. Remove `session: false` from `astro.config.mjs`.
 
 ## Running locally
 

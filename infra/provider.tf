@@ -3,8 +3,9 @@ terraform {
 
   required_providers {
     cloudflare = {
-      source  = "cloudflare/cloudflare"
-      version = "~> 5.0"
+      source = "cloudflare/cloudflare"
+      # >= 5.30 for `jurisdiction` on cloudflare_workers_kv_namespace.
+      version = "~> 5.30"
     }
   }
 

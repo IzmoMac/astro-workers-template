@@ -45,7 +45,7 @@ require_secret() {
   echo "Set $var_name" >&2
 }
 
-require_secret CLOUDFLARE_API_TOKEN "Cloudflare API token (scope to what main.tf manages, e.g. D1: Edit, Zero Trust Access: Edit; add Workers Scripts: Edit too if reusing it for wrangler deploy)"
+require_secret CLOUDFLARE_API_TOKEN "Cloudflare API token (scope to what main.tf manages, e.g. D1: Edit, Zero Trust Access: Edit; add Workers Scripts: Edit too if reusing it for cf deploy)"
 require_secret CLOUDFLARE_ACCOUNT_ID "Cloudflare account ID"
 require_secret TF_STATE_BUCKET "Terraform state R2 bucket name"
 require_secret R2_ACCESS_KEY_ID "R2 API token Access Key ID"

@@ -1,0 +1,128 @@
+name: Preview
+
+# One Cloudflare Worker Preview per pull request, named pr-<number>, under the
+# project's own Worker. Its URL is commented on the PR, and it's deleted when
+# the PR is closed or merged.
+#
+# Previews should never touch production data. `cf previews deploy` evaluates
+# cloudflare.config.ts with `isPreview: true`, and storage bindings there are
+# written to be left out (or pointed at separate resources) when it's set.
+# Worker secrets aren't copied from production. See README.md "Preview
+# deployments".
+#
+# Previews are public on workers.dev unless Cloudflare Access covers them.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-pr-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Same gate as main.yml: a fresh clone still named after the template
+  # shouldn't deploy anything.
+  check-project-name:
+    name: Check project name is set
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+      worker_name: ${{ steps.check.outputs.worker_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: check
+        run: |
+          name="$(jq -r .name package.json)"
+          if [ "$name" = "astro-workers-template" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::package.json still has the placeholder name — skipping preview."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "worker_name=$name" >> "$GITHUB_OUTPUT"
+
+  deploy-preview:
+    name: Deploy preview
+    needs: check-project-name
+    # Fork PRs don't get repo secrets, so they can't deploy.
+    if: >-
+      needs.check-project-name.outputs.configured == 'true' &&
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - run: pnpm test
+
+      # Builds with `isPreview: true` and uploads. The JSON result goes to
+      # stdout, everything else to stderr. Calls the binary directly because
+      # `pnpm exec` can print its own messages to stdout.
+      - name: Deploy preview
+        id: deploy
+        run: |
+          ./node_modules/.bin/cf previews deploy --preview-name "pr-$PR_NUMBER" > "$RUNNER_TEMP/preview.json"
+          url="$(jq -er '.preview_urls[0]' "$RUNNER_TEMP/preview.json")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_SEND_TELEMETRY: "false"
+
+      - name: Comment preview URL on PR
+        uses: actions/github-script@v9
+        env:
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const marker = '<!-- preview-url -->'
+            const body = `${marker}\nPreview: ${process.env.PREVIEW_URL}\n\nUpdated for ${process.env.SHA.slice(0, 7)}.`
+            const { owner, repo } = context.repo
+            const issue_number = context.payload.pull_request.number
+            const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number })
+            const existing = comments.find(c => c.body?.includes(marker))
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body })
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number, body })
+            }
+
+  cleanup-preview:
+    name: Delete preview
+    needs: check-project-name
+    if: >-
+      needs.check-project-name.outputs.configured == 'true' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - run: npx --yes cf@1 previews delete "pr-$PR_NUMBER" --worker "$WORKER_NAME" --force
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+          WORKER_NAME: ${{ needs.check-project-name.outputs.worker_name }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_SEND_TELEMETRY: "false"

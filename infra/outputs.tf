@@ -1,10 +1,11 @@
 # Empty on purpose — no resources are provisioned yet (see main.tf).
 #
-# Uncomment once a resource whose generated ID needs to be wired into
-# wrangler.jsonc exists in main.tf (e.g. the commented D1 example there).
-# CI's `terraform` job reads outputs like this to patch wrangler.jsonc
-# before `deploy-worker` runs — see README.md "Wiring a
-# Terraform-provisioned ID into wrangler.jsonc".
+# Add an output here when cloudflare.config.ts needs a resource's generated
+# ID. CI exposes every non-sensitive string output to the build as
+# TF_OUT_<NAME> (uppercased), so no workflow change is needed — see README.md
+# "Wiring a Terraform-provisioned ID into cloudflare.config.ts". Don't output
+# the account ID or any other value that is also a GitHub secret: GitHub drops
+# job outputs that contain one.
 #
 # output "d1_database_id" {
 #   value = cloudflare_d1_database.example.id
