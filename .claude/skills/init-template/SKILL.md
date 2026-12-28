@@ -6,9 +6,8 @@ description: Initialize this Astro + Cloudflare Workers template for a new proje
 # Initialize Template
 
 This repo starts life as a clone of a generic template. Before real work begins,
-the placeholder project name needs to be replaced everywhere it's used as an
-identifier (npm package name, deployed Cloudflare Worker name, ignore-file
-entry), not just where it appears in prose.
+the placeholder project name needs to be replaced. `package.json` is the single
+source of truth: `cloudflare.config.ts` reads the Worker name from it.
 
 ## 1. Find the current placeholder name
 
@@ -23,11 +22,13 @@ CURRENT_NAME=$(node -p "require('./package.json').name")
 Then find every file that references it:
 
 ```
-grep -rIl "$CURRENT_NAME" . --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=.wrangler
+grep -rIl "$CURRENT_NAME" . --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=.cloudflare --exclude-dir=.astro
 ```
 
-Expect to see at least `package.json` and `wrangler.jsonc`. Report any
-additional matches to the user before proceeding — don't silently skip them.
+Expect `package.json`, plus the CI gate in `.github/workflows/` and the docs
+that describe it (README.md, AGENTS.md, this skill). Leave the gate and docs as
+they are: the gate works by comparing against the placeholder. Report any other
+matches to the user before proceeding — don't silently skip them.
 
 ## 2. Ask for the new name
 
@@ -38,7 +39,7 @@ Ask what the new project should be called. Once you have an answer, derive:
 
 - **slug**: lowercase, digits and hyphens only, no leading/trailing hyphen,
   no consecutive hyphens (e.g. `my-cool-app`). This is what goes in
-  `package.json`'s `name` and `wrangler.jsonc`'s `name`. Cloudflare Worker
+  `package.json`'s `name`, which is also the Worker name. Cloudflare Worker
   names and npm package names both require this shape — if the user's answer
   doesn't already fit it, normalize it (`My Cool App` → `my-cool-app`) and
   confirm the derived slug with them before writing anything.
@@ -48,15 +49,13 @@ Ask what the new project should be called. Once you have an answer, derive:
 
 Replace `CURRENT_NAME` with the new slug in:
 
-- `package.json` — the `"name"` field.
-- `wrangler.jsonc` — the `"name"` field. This is the actual Worker name
-  Cloudflare deploys under, so it determines the `*.workers.dev` URL. Flag
-  this to the user: if a Worker was already deployed under the old name,
-  renaming here does not rename or delete that existing Worker — it starts
-  a **new** one on the next `wrangler deploy`. If they need the old one
-  removed, that's a separate, explicit action (don't do it as part of this
-  skill).
-- Any other file the grep in step 1 turned up.
+- `package.json` — the `"name"` field. This is also the Worker name Cloudflare
+  deploys under, so it determines the `*.workers.dev` URL. Flag this to the
+  user: if a Worker was already deployed under the old name, renaming here
+  does not rename or delete that existing Worker — it starts a **new** one on
+  the next deploy. If they need the old one removed, that's a separate,
+  explicit action (don't do it as part of this skill).
+- Any other file from step 1 that uses the name as an identifier.
 
 Also update `src/layouts/Layout.astro`'s `<title>` tag (currently
 `Astro Basics`, the stock Astro-starter placeholder) to the new **title**.
@@ -66,10 +65,9 @@ generic slug could theoretically collide with unrelated text.
 
 ## 4. Verify
 
-- Re-run the grep from step 1 to confirm no leftover occurrences of the old
-  name remain (outside of `.git` history, which is expected and fine).
-- Run `pnpm astro check` (or equivalent) if available to make sure nothing
-  broke.
+- Re-run the grep from step 1 to confirm the old name only remains in the CI
+  gate and the docs that describe it.
+- Run `pnpm build` and `pnpm test` to make sure nothing broke.
 - Show the user a summary of what changed (`git diff --stat` is enough) and
   stop there — do not commit on their behalf.
 

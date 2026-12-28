@@ -2,7 +2,7 @@
   "name": "astro-workers",
 
   // TypeScript/Node base — pnpm is enabled via corepack in postCreateCommand
-  "image": "mcr.microsoft.com/devcontainers/typescript-node:22-bookworm",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:24-bookworm",
 
   "features": {
     "ghcr.io/devcontainers/features/git:1": {},
@@ -24,11 +24,10 @@
     }
   },
 
-  // Astro dev server (4321) + wrangler dev (8787, and 8788 for a second worker if needed)
-  "forwardPorts": [4321, 8787, 8788],
+  // Astro dev server (runs in workerd, so bindings work there too)
+  "forwardPorts": [4321],
   "portsAttributes": {
-    "4321": { "label": "Astro dev", "onAutoForward": "notify" },
-    "8787": { "label": "Wrangler dev (Worker)", "onAutoForward": "notify" }
+    "4321": { "label": "Astro dev", "onAutoForward": "notify" }
   },
 
   "containerEnv": {
@@ -54,15 +53,15 @@
     "AWS_SECRET_ACCESS_KEY": "${localEnv:R2_SECRET_ACCESS_KEY}"
   },
 
-  // Persist Claude Code auth/memory, gh CLI auth, and Wrangler login across rebuilds.
+  // Persist Claude Code auth/memory and gh CLI auth across rebuilds.
   "mounts": [
     "source=claude-code-config,target=/home/node/.claude,type=volume",
     "source=gh-cli-config,target=/home/node/.config/gh,type=volume"
   ],
 
   // corepack gives you the exact pnpm version pinned in package.json (packageManager field).
-  // wrangler + skills CLI are left as npx/pnpm-dlx tools rather than global installs,
-  // so version drift is controlled by your lockfile / CI instead of the container image.
+  // cf is a devDependency (`pnpm exec cf`), so its version is controlled by the lockfile
+  // instead of the container image.
   "postCreateCommand": "bash .devcontainer/post-create.sh",
 
   "customizations": {

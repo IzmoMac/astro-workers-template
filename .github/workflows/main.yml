@@ -17,14 +17,14 @@ jobs:
     outputs:
       configured: ${{ steps.check.outputs.configured }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: check
         run: |
           name="$(jq -r .name package.json)"
           if [ "$name" = "astro-workers-template" ]; then
             echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::package.json still has the placeholder name 'astro-workers-template' — run the init-template skill (or rename it manually in package.json and wrangler.jsonc) before CI will deploy. Skipping deploy jobs."
+            echo "::warning::package.json still has the placeholder name 'astro-workers-template' — run the init-template skill (or change the name in package.json) before CI will deploy. Skipping deploy jobs."
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
@@ -46,12 +46,11 @@ jobs:
       TF_VAR_cloudflare_api_token: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       TF_VAR_cloudflare_account_id: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
     outputs:
-      d1_database_id: ${{ steps.tf-outputs.outputs.d1_database_id }}
-      session_kv_namespace_id: ${{ steps.tf-outputs.outputs.session_kv_namespace_id }}
+      env: ${{ steps.tf-outputs.outputs.env }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
 
       - name: Generate backend config
         run: |
@@ -78,11 +77,15 @@ jobs:
       - name: Export outputs for deploy-worker
         id: tf-outputs
         run: |
-          # Empty string (not a failure) when a project hasn't defined this
-          # output yet — see outputs.tf. deploy-worker only patches
-          # wrangler.jsonc when this is non-empty.
-          echo "d1_database_id=$(terraform output -raw d1_database_id 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
-          echo "session_kv_namespace_id=$(terraform output -raw session_kv_namespace_id 2>/dev/null || true)" >> "$GITHUB_OUTPUT"
+          # Every non-sensitive, single-line string output, as JSON keyed by
+          # TF_OUT_<NAME>. {} when a project has no outputs yet.
+          set -o pipefail
+          outputs="$(terraform output -json | jq -c '
+            with_entries(
+              select((.value.sensitive | not) and (.value.value | type == "string" and (test("\n") | not)))
+              | {key: "TF_OUT_\(.key | ascii_upcase)", value: .value.value}
+            )')"
+          echo "env=$outputs" >> "$GITHUB_OUTPUT"
 
   deploy-worker:
     name: Deploy Worker
@@ -92,50 +95,33 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
 
       - run: pnpm test
 
-      # Must run before `pnpm build`, not after: @astrojs/cloudflare's build
-      # step snapshots the resolved wrangler config into
-      # dist/server/wrangler.json, and `wrangler deploy` deploys from that
-      # snapshot, not from the root wrangler.jsonc. Patching after build
-      # bakes in the placeholder IDs and deploy fails (D1: "database
-      # '00000000-...' which was not found"; KV: wrangler auto-provisions
-      # an untracked namespace instead, which then fails every subsequent
-      # deploy with "already exists [code: 10014]") even though this step
-      # and terraform apply both succeeded. Don't move this back below
-      # `pnpm build` for "readability" — see infra/README.md. Each patch
-      # only runs if the matching terraform output is non-empty, so
-      # projects that haven't provisioned a given resource yet just skip
-      # it.
-      - name: Patch Terraform-provisioned IDs into wrangler.jsonc
-        run: |
-          if [ -n "${{ needs.terraform.outputs.d1_database_id }}" ]; then
-            jq --arg id "${{ needs.terraform.outputs.d1_database_id }}" \
-              '.d1_databases[0].database_id = $id' wrangler.jsonc > wrangler.jsonc.tmp
-            mv wrangler.jsonc.tmp wrangler.jsonc
-          fi
-          if [ -n "${{ needs.terraform.outputs.session_kv_namespace_id }}" ]; then
-            jq --arg id "${{ needs.terraform.outputs.session_kv_namespace_id }}" \
-              '.kv_namespaces[0].id = $id' wrangler.jsonc > wrangler.jsonc.tmp
-            mv wrangler.jsonc.tmp wrangler.jsonc
-          fi
+      # Must run before `pnpm build`: the build evaluates cloudflare.config.ts,
+      # which reads these variables, and writes the result to
+      # .cloudflare/output. `cf deploy --prebuilt` deploys from there. See
+      # infra/README.md.
+      - name: Expose Terraform outputs to cloudflare.config.ts
+        env:
+          TF_OUTPUTS: ${{ needs.terraform.outputs.env }}
+        run: jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$TF_OUTPUTS" >> "$GITHUB_ENV"
 
       - run: pnpm build
 
       - name: Deploy to Cloudflare Workers
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy
+        run: pnpm exec cf deploy --prebuilt
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_SEND_TELEMETRY: "false"

@@ -14,13 +14,8 @@ sudo chown -R node:node "${CLAUDE_CONFIG_DIR:-/home/node/.claude}"
 echo "==> Enabling corepack (needs sudo: writes to /usr/local/bin)"
 sudo corepack enable
 
-echo "==> Activating pinned pnpm via corepack"
-corepack prepare pnpm@latest --activate
-
-echo "==> Installing global CLIs (npm pinned to v11 — v12 blocks install scripts by"
-echo "    default as of July 2026, which can silently break wrangler's postinstall"
-echo "    step that fetches the workerd binary)"
-sudo npm install -g npm@11 wrangler
+echo "==> Activating the pnpm version pinned in package.json"
+corepack install
 
 if [ -f pnpm-lock.yaml ]; then
   echo "==> pnpm-lock.yaml found, installing workspace deps"

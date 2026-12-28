@@ -1,17 +1,16 @@
 name: Preview
 
-# One Worker per pull request, named <package.json name>-pr-<number>, with its
-# URL commented on the PR. Deleted when the PR is closed or merged.
+# One Cloudflare Worker Preview per pull request, named pr-<number>, under the
+# project's own Worker. Its URL is commented on the PR, and it's deleted when
+# the PR is closed or merged.
 #
-# Previews never touch production data: every storage binding (KV, D1, R2)
-# is stripped from the preview build, and Worker secrets aren't copied
-# (secrets belong to the production Worker only). Code paths that need a
-# binding or secret will fail in a preview. If a project needs working
-# storage in previews, give previews their own resources rather than
-# pointing them at production ones. See README.md "Preview deployments".
+# Previews should never touch production data. `cf previews deploy` evaluates
+# cloudflare.config.ts with `isPreview: true`, and storage bindings there are
+# written to be left out (or pointed at separate resources) when it's set.
+# Worker secrets aren't copied from production. See README.md "Preview
+# deployments".
 #
-# Previews are public on workers.dev unless the account's Cloudflare Access
-# covers *.workers.dev.
+# Previews are public on workers.dev unless Cloudflare Access covers them.
 
 on:
   pull_request:
@@ -32,13 +31,11 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       configured: ${{ steps.check.outputs.configured }}
-      preview_name: ${{ steps.check.outputs.preview_name }}
+      worker_name: ${{ steps.check.outputs.worker_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - id: check
-        env:
-          PR_NUMBER: ${{ github.event.number }}
         run: |
           name="$(jq -r .name package.json)"
           if [ "$name" = "astro-workers-template" ]; then
@@ -47,9 +44,7 @@ jobs:
           else
             echo "configured=true" >> "$GITHUB_OUTPUT"
           fi
-          # Worker names are capped at 63 characters.
-          suffix="-pr-$PR_NUMBER"
-          echo "preview_name=${name:0:$((63 - ${#suffix}))}$suffix" >> "$GITHUB_OUTPUT"
+          echo "worker_name=$name" >> "$GITHUB_OUTPUT"
 
   deploy-preview:
     name: Deploy preview
@@ -63,59 +58,39 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    env:
-      PREVIEW_NAME: ${{ needs.check-project-name.outputs.preview_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
 
       - run: pnpm test
 
-      # Must run before `pnpm build`: @astrojs/cloudflare snapshots the
-      # wrangler config into dist/server/wrangler.json and `wrangler deploy`
-      # deploys from that snapshot (see the note in main.yml). Full-line `//`
-      # comments are dropped first so jq can parse the file.
-      - name: Patch wrangler.jsonc for preview
-        run: |
-          grep -v '^[[:space:]]*//' wrangler.jsonc > wrangler.jsonc.tmp
-          jq --arg name "$PREVIEW_NAME" \
-            'del(.kv_namespaces, .d1_databases, .r2_buckets) | .name = $name' \
-            wrangler.jsonc.tmp > wrangler.jsonc
-          rm wrangler.jsonc.tmp
-
-      - run: pnpm build
-
-      # The one patch that has to come *after* the build: with kv_namespaces
-      # gone, @astrojs/cloudflare re-adds SESSION to the snapshot without an
-      # id, and wrangler would then auto-provision an untracked KV namespace
-      # for every preview (leaked on cleanup, and the 10014 failure on the
-      # next push). Removing it here leaves the preview with no KV at all;
-      # Astro.session simply has no backend there.
-      - name: Drop the adapter's SESSION binding from the build snapshot
-        run: |
-          jq 'del(.kv_namespaces)' dist/server/wrangler.json > wrangler.json.tmp
-          mv wrangler.json.tmp dist/server/wrangler.json
-
-      - name: Deploy preview Worker
+      # Builds with `isPreview: true` and uploads. The JSON result goes to
+      # stdout, everything else to stderr. Calls the binary directly because
+      # `pnpm exec` can print its own messages to stdout.
+      - name: Deploy preview
         id: deploy
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy
+        run: |
+          ./node_modules/.bin/cf previews deploy --preview-name "pr-$PR_NUMBER" > "$RUNNER_TEMP/preview.json"
+          url="$(jq -er '.preview_urls[0]' "$RUNNER_TEMP/preview.json")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_SEND_TELEMETRY: "false"
 
       - name: Comment preview URL on PR
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
-          PREVIEW_URL: ${{ steps.deploy.outputs.deployment-url }}
+          PREVIEW_URL: ${{ steps.deploy.outputs.url }}
           SHA: ${{ github.event.pull_request.head.sha }}
         with:
           script: |
@@ -140,12 +115,14 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
 
-      - run: npx --yes wrangler@4 delete --name "$PREVIEW_NAME" --force
+      - run: npx --yes cf@1 previews delete "pr-$PR_NUMBER" --worker "$WORKER_NAME" --force
         env:
-          PREVIEW_NAME: ${{ needs.check-project-name.outputs.preview_name }}
+          PR_NUMBER: ${{ github.event.number }}
+          WORKER_NAME: ${{ needs.check-project-name.outputs.worker_name }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_SEND_TELEMETRY: "false"
